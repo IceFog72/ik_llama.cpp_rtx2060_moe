@@ -1,6 +1,6 @@
 # IceFog72 fork of ik_llama.cpp
 
-[IceFog72/ik_llama.cpp](https://github.com/IceFog72/ik_llama.cpp) is upstream `ik_llama.cpp` plus hybrid CPU/GPU work for MoE models on a single consumer GPU. Development and measurements use an RTX 2060 (6 GB) with a Ryzen 7 2700X (8 cores). Every addition is opt-in: without the flags below, the fork behaves like upstream. Last merged with upstream `main` on 2026-10-23.
+[IceFog72/ik_llama.cpp](https://github.com/IceFog72/ik_llama.cpp) adds hybrid CPU/GPU execution for MoE models, file-backed n-gram caching, and runtime layer looping to upstream `ik_llama.cpp`. Development and measurements use an RTX 2060 (6 GB) with a Ryzen 7 2700X (8 cores). The fork features below are opt-in. Last merged with upstream `main` on 2026-12-05; fork overview updated on 2026-12-06.
 
 ## What differs from upstream
 
@@ -8,36 +8,73 @@
 |---|---|---|
 | Expert cache in VRAM. Each MoE layer of decode runs its cached experts on the GPU and the rest on a persistent CPU team, at the same time. | `--moe-resident N\|auto` (`N`: cache cap in MiB) | [moe-resident-profiler-new.md](docs/moe-resident-profiler-new.md) |
 | Routing-history residency policy: GPU expert lookup, packed CPU results, background admission, stable cache resizing. | `--moe-resident-profiler new` | [moe-resident-profiler-new.md](docs/moe-resident-profiler-new.md) |
-| Next-layer expert prefetch. The next layer's router predicts its experts, and missing ones upload after the CPU experts finish. | `--moe-resident-prefetch N` (0–8) | [moe-resident-profiler-new.md](docs/moe-resident-profiler-new.md) |
-| Adaptive workspace. Prefill uses a large ubatch, then generation hands that VRAM back to the expert cache. Default with residency when `-ub` is not set. | `--moe-resident-ubatch N` | [moe-resident-ubatch.md](docs/moe-resident-ubatch.md) |
+| Next-layer expert prefetch, including a forecast for Qwen4's `qwen4exp` architecture. Missing predicted experts upload after the current layer's CPU experts finish. | `--moe-resident-prefetch N` (0–8) | [moe-resident-profiler-new.md](docs/moe-resident-profiler-new.md) |
+| Expert work stealing. After routing, upload some of the current layer's CPU misses and compute them on the GPU while the CPU computes the rest. The count is bounded by `N` and measured CPU/upload costs. Requires residency and the new profiler. | `--moe-resident-steal N` (0–8; default 0) | [CLI options](common/common.cpp) |
+| Adaptive workspace. Initial prefill and long follow-up prompts use a large ubatch, then generation hands that VRAM back to the expert cache. Default with residency when `-ub` is not set, for supported single-slot configurations. Embedded MTP workspaces are coordinated. | `--moe-resident-ubatch N` | [moe-resident-ubatch.md](docs/moe-resident-ubatch.md) |
 | Expert offload batch measured at startup for each model (upload time against CPU expert time). Used unless `-cuda offload-batch-size` is set. | automatic | [moe-resident-ubatch.md](docs/moe-resident-ubatch.md) |
 | Decode attention reads Q4_0 K and Q4_0/Q8_0 V directly, for 1 token or 2 (MTP verification), without converting the KV cache to f16. | `-cuda fa-quant-tile=1` | [quantized-kv-tiles.md](docs/quantized-kv-tiles.md) |
 | GPU-side wait for CPU expert results (experimental, no measured gain yet). The hardware wait needs `NVreg_EnableStreamMemOPs=1` (`scripts/nvidia-stream-memops.sh`). | `--moe-resident-device-join` | [moe-resident-profiler-new.md](docs/moe-resident-profiler-new.md) |
+| File-backed `qwen4exp` n-gram table. On Linux, a bounded row cache uses direct I/O to keep the table out of the OS page cache; optional background prefetch loads later ubatches while earlier ones compute. | `--engram-cache N` (MiB), `--engram-prefetch` | [parameters.md](docs/parameters.md) |
+| Runtime layer looping for `qwen35moe` and `qwen4exp`, with separate attention caches and recurrent state for each pass over shared weights. Qwen4 can also load trained entry gates and cross-pass mixers. | `--loop-layers START-END:COUNT`, `--loop-adapter FNAME` | [loop-layers-qwen4.md](docs/loop-layers-qwen4.md) |
+| Optional CUDA row kernels for BF16 weights with 2–8 token columns and short quantized rows with 1–4 token columns. | `-cuda bf16-mmv=1,mmvq-row-warp=1` | [CLI options](common/common.cpp) |
 
-Other fork changes include n-gram drafting fixes, `ignore_eos` suppressing every end-of-generation token, Q2_0 quantization and per-request sampler reset. [fork-improvements.md](docs/fork-improvements.md) records every fork change with commits and measurements.
+Other fork changes include n-gram drafting fixes, `ignore_eos` suppressing every end-of-generation token, Q2_0 quantization and per-request sampler reset. [fork-improvements.md](docs/fork-improvements.md) records the fork's work through 2026-10-23, with commits and measurements.
 
 ## Recommended flags
 
 Qwen3.6-35B-A3B (UD-Q4_K_M) on a 6 GB GPU with 64K context and MTP:
 
 ```
-llama-server -m Qwen3.6-35B-A3B-UD-Q4_K_M.gguf --jinja -fa on --no-context-shift \
+./build/bin/llama-server -m Qwen3.6-35B-A3B-UD-Q4_K_M.gguf --jinja -fa on --no-context-shift \
   -ngl 999 -cmoe -np 1 --ctx-size 65536 -b 2048 -wgt 1 -t 8 -tb 8 \
   -ctk q4_0 -ctv q4_0 -ctv-first q8_0,4 -ctv-last q8_0,4 --k-cache-hadamard --v-cache-hadamard \
   --moe-resident 2048 --moe-resident-profiler new --moe-resident-prefetch 2 \
   -cuda fa-quant-tile=1 --spec-type mtp:n_max=1,p_min=0.0
 ```
 
-On the reference machine this generates about 45–48 t/s on short prompts and about 37 t/s at 28K context. Prefill runs at about 430–700 t/s.
+Measurements recorded on 2026-10-23 on the reference machine were about 45–48 t/s on short prompts and about 37 t/s at 28K context, with prefill at about 430–700 t/s. These figures describe that model and configuration; they are not Qwen4 or loop-adapter benchmarks.
 
 - `-cmoe` keeps experts in RAM. `--moe-resident` then caches the frequently used ones in VRAM.
 - `-t 8 -tb 8`: use the physical core count. With MTP, `-tb 16` (SMT threads) halved generation speed.
-- `-wgt 1` sizes the worst-case graph for one output row, which frees VRAM for the expert cache.
-- Q4_0 KV with Hadamard rotation preserves accuracy. `-cuda fa-quant-tile=1` keeps long-context decode fast with it.
+- `-wgt 1` sizes ordinary worst-case graphs for one output row. With embedded MTP, adaptive target workspace sizing reserves all prompt output rows for the predictor instead.
+- Hadamard rotation can improve the quality of quantized KV caches. `-cuda fa-quant-tile=1` accelerates supported long-context decode shapes; see [scope and measurements](docs/quantized-kv-tiles.md).
 - Do not set `-ub`: the adaptive workspace sizes prefill from free VRAM.
 - Do not set `-cuda offload-batch-size`: it is measured at startup. The log reports `expert offload: ... -> offload from N tokens`.
 - Close other GPU users, such as a browser, before benchmarking. The expert cache sizes itself from free VRAM.
 - On the client side, leave `n_probs` off unless you need token probabilities (it costs about 1.5 t/s).
+
+Combine CUDA options in a single argument, for example
+`-cuda fa-quant-tile=1,bf16-mmv=1,mmvq-row-warp=1`. Repeating `-cuda` replaces its earlier value.
+The two row-kernel options and `--moe-resident-steal` are optional tuning controls; the measurements above did not use them.
+
+## Qwen4 loop adapter
+
+Layer looping repeats a range of physical layers while sharing their weights.
+`--loop-layers 12-28:2` runs layers 12 through 27 twice; `:3` runs them three times.
+For a 40-layer model, those settings execute 56 or 72 main layers respectively.
+Each extra pass adds attention-cache and recurrent-state memory as well as compute.
+
+To use a trained Qwen4 loop adapter, place its `ckpt_best_alesha_v3.safetensors`
+and matching `ckpt_best_alesha_v3.json` together, then convert it from the repository root.
+The converter requires Python with the [local GGUF package's dependencies](gguf-py/pyproject.toml).
+
+```sh
+python3 convert_loop_adapter_to_gguf.py ckpt_best_alesha_v3.safetensors \
+  -o looped-qwen4-35b-adapter.gguf
+
+./build/bin/llama-server -m Qwen4-35B-A3B.gguf --jinja -fa on \
+  -ngl 999 -cmoe -np 1 -c 32768 -b 2048 -t 8 -tb 8 \
+  --moe-resident auto --moe-resident-profiler new \
+  --loop-layers 12-28:2 --loop-adapter looped-qwen4-35b-adapter.gguf
+```
+
+The adapter provides an entry gate and cross-pass mixers. The converter rejects
+checkpoints with nonzero layer LoRA weights because the runtime does not implement them.
+The loop range cannot include the first or last main layer or the n-gram (PLE) layer;
+the MTP layer is not looped. DFlash drafting is unsupported with Qwen4 looping.
+See [the loop-adapter guide](docs/loop-layers-qwen4.md) for the adapter source,
+additional loop controls, and limitations. The adapter author's vLLM quality and
+performance results have not been reproduced in this fork.
 
 ---
 
@@ -78,7 +115,7 @@ Fork of [llama.cpp](https://github.com/ggerganov/llama.cpp), started in June 202
 ### Prerequisites
 
 ```
-git clone https://github.com/ikawrakow/ik_llama.cpp
+git clone https://github.com/IceFog72/ik_llama.cpp
 
 cd ik_llama.cpp
 ```
@@ -133,7 +170,9 @@ That's all! Open [http://127.0.0.1:8080](http://127.0.0.1:8080) in Browser and s
 
 ### Run in Docker or Podman
 
-Pull one of the available images from `ghcr.io`. [View all tags](https://github.com/ikawrakow/ik_llama.cpp/pkgs/container/ik-llama-cpp/versions?filters%5Bversion_type%5D=tagged)
+The images below are published by upstream `ik_llama.cpp`. Build this fork from source
+to use the fork features described above. For the upstream images, pull from `ghcr.io`.
+[View all tags](https://github.com/ikawrakow/ik_llama.cpp/pkgs/container/ik-llama-cpp/versions?filters%5Bversion_type%5D=tagged)
 
 ```bash
 docker pull ghcr.io/ikawrakow/ik-llama-cpp:cpu-swap
@@ -154,6 +193,16 @@ Check [Step by step guide](./docker/README.md) for image customization and other
 ### [Common parameters and options](./docs/parameters.md)
 
 ## Latest News
+
+**December updates in this checkout**
+
+- Qwen4 and Qwen4-MoE (`qwen4exp`) [PR 3083](https://github.com/ikawrakow/ik_llama.cpp/pull/3083), plus fork [runtime looping and trained loop adapters](#qwen4-loop-adapter).
+- Fork: `--engram-cache` / `--engram-prefetch`, `--moe-resident-steal`, Qwen4 expert forecasts, and optional BF16 / short-row CUDA kernels; see [the fork overview](#what-differs-from-upstream).
+- Fork: long follow-up prompts can reuse the large prefill workspace before returning VRAM to the expert cache for generation; see [adaptive workspace behavior](docs/moe-resident-ubatch.md).
+- CUDA MoE prefill improvements [PR 3102](https://github.com/ikawrakow/ik_llama.cpp/pull/3102) and overlapping GPU/CPU execution for share-split MoE cache layers [PR 3060](https://github.com/ikawrakow/ik_llama.cpp/pull/3060).
+- DeepSeek-V4.1: load Unsloth GGUFs with `ple.*` Engram layout, `deepseek41v` vision projectors, and chat templates using `dict()` [PR 3055](https://github.com/ikawrakow/ik_llama.cpp/pull/3055).
+
+**Earlier upstream roundup**
 
 _Last updated: 2026-11-17. Newest first. Older entries are in the sections below._
 
@@ -225,6 +274,7 @@ _Last updated: 2026-11-17. Newest first. Older entries are in the sections below
 
 Newest first.
 
+- Qwen4 and Qwen4-MoE (`qwen4exp`) [PR 3083](https://github.com/ikawrakow/ik_llama.cpp/pull/3083); fork runtime looping and trained adapters are described [above](#qwen4-loop-adapter)
 - Step-5-Preview dense text [PR 2914](https://github.com/ikawrakow/ik_llama.cpp/pull/2914)
 - Raon-1 nano (3.1B dense hybrid: RDA + NoPE MLA + MTP) [PR 2903](https://github.com/ikawrakow/ik_llama.cpp/pull/2903)
 - HY MT2-30B-A3B (Hunyuan V3 MoE, `hy_v3`) [PR 2900](https://github.com/ikawrakow/ik_llama.cpp/pull/2900)
