@@ -22,30 +22,50 @@ Other fork changes include n-gram drafting fixes, `ignore_eos` suppressing every
 
 ## Recommended flags
 
-Qwen3.6-35B-A3B (UD-Q4_K_M) on a 6 GB GPU with 64K context and MTP:
+Qwen4-35B-A3B (UD-Q4_K_M) on the reference 6 GB GPU with 64K context and MTP.
+This matches the launcher's `qwen4-ik-b3072-engram` preset, including its model-level
+flags. Run from the repository root and replace the model path with your first GGUF shard:
 
-```
-./build/bin/llama-server -m Qwen3.6-35B-A3B-UD-Q4_K_M.gguf --jinja -fa on --no-context-shift \
-  -ngl 999 -cmoe -np 1 --ctx-size 65536 -b 2048 -wgt 1 -t 8 -tb 8 \
+```sh
+./build/bin/llama-server -m /path/to/Qwen4-35B-A3B-UD-Q4_K_M-00001-of-00002.gguf \
+  --alias qwen4 --host 0.0.0.0 --no-mmap -dple \
+  --top-k 20 --top-p 0.95 --min-p 0.00 --temp 1 \
+  --jinja -fa on --no-context-shift -ngl 999 -np 1 \
   -ctk q4_0 -ctv q4_0 -ctv-first q8_0,4 -ctv-last q8_0,4 --k-cache-hadamard --v-cache-hadamard \
+  -t 8 -tb 8 -b 3072 -wgt 1 -cmoe --ctx-size 65536 \
   --moe-resident 2048 --moe-resident-profiler new --moe-resident-prefetch 2 \
-  -cuda fa-quant-tile=1 --spec-type mtp:n_max=1,p_min=0.0
+  --moe-resident-steal 3 --moe-resident-ubatch 96 \
+  -cuda fa-quant-tile=1,bf16-mmv=1 --spec-type mtp:n_max=1,p_min=0.0 \
+  --engram-cache 128 --engram-prefetch
 ```
 
-Measurements recorded on 2026-10-23 on the reference machine were about 45–48 t/s on short prompts and about 37 t/s at 28K context, with prefill at about 430–700 t/s. These figures describe that model and configuration; they are not Qwen4 or loop-adapter benchmarks.
+With the launcher installed and that preset configured, the equivalent launch is:
+
+```sh
+python3 /mnt/LLM/Text/llama-launcher/llama-launch.py qwen4-ik-b3072-engram
+```
+
+Two saved Qwen4 runs on 2026-12-05 processed 15,350-token prompts at 337–386 t/s
+and generated 1,984–2,166 tokens at 22.9–24.3 t/s. The logs are named for this
+preset but do not record the full launch command; these historical observations
+do not establish the fastest settings for the current build.
+Earlier Qwen3.6 measurements remain in [the workspace guide](docs/moe-resident-ubatch.md).
 
 - `-cmoe` keeps experts in RAM. `--moe-resident` then caches the frequently used ones in VRAM.
-- `-t 8 -tb 8`: use the physical core count. With MTP, `-tb 16` (SMT threads) halved generation speed.
+- `--moe-resident-steal 3` lets the new profiler move up to three current-layer CPU misses to the GPU when measured CPU/upload costs favor it.
+- `-t 8 -tb 8` uses the reference CPU's physical core count. Adjust both for your CPU.
 - `-wgt 1` sizes ordinary worst-case graphs for one output row. With embedded MTP, adaptive target workspace sizing reserves all prompt output rows for the predictor instead.
 - Hadamard rotation can improve the quality of quantized KV caches. `-cuda fa-quant-tile=1` accelerates supported long-context decode shapes; see [scope and measurements](docs/quantized-kv-tiles.md).
-- Do not set `-ub`: the adaptive workspace sizes prefill from free VRAM.
+- Leave `-ub` unset: the adaptive workspace sizes prefill from free VRAM up to `-b 3072`. `--moe-resident-ubatch 96` sets the generation and short-follow-up ceiling; long follow-ups can use the larger prefill workspace again.
+- `--engram-cache 128` uses a 128 MiB direct-I/O row cache for the n-gram table on Linux. It implies `-dple`; the preset also passes `-dple` explicitly. `--engram-prefetch` loads later ubatches' rows in the background.
+- With `--no-mmap`, dense weights are copied into memory while the deferred n-gram table remains file-backed.
 - Do not set `-cuda offload-batch-size`: it is measured at startup. The log reports `expert offload: ... -> offload from N tokens`.
 - Close other GPU users, such as a browser, before benchmarking. The expert cache sizes itself from free VRAM.
-- On the client side, leave `n_probs` off unless you need token probabilities (it costs about 1.5 t/s).
+- On the client side, leave `n_probs` off unless you need token probabilities.
 
-Combine CUDA options in a single argument, for example
-`-cuda fa-quant-tile=1,bf16-mmv=1,mmvq-row-warp=1`. Repeating `-cuda` replaces its earlier value.
-The two row-kernel options and `--moe-resident-steal` are optional tuning controls; the measurements above did not use them.
+Keep CUDA options in a single argument: repeating `-cuda` replaces its earlier value.
+The preset uses `fa-quant-tile=1,bf16-mmv=1`; `mmvq-row-warp=1` is a separate
+optional tuning control. Layer looping and a loop adapter are configured separately below.
 
 ## Qwen4 loop adapter
 
